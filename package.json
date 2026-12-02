@@ -1,0 +1,15 @@
+{
+  "name": "fate-arena",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "verify": "node scripts/fate-verify.mjs",
+    "verify-seal": "node scripts/fate-agent-verify.mjs",
+    "score": "node scripts/fate-agent-score.mjs",
+    "bot": "node bot/bot.ts"
+  }
+}
