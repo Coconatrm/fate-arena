@@ -18,7 +18,10 @@
 //      were committed while their markets were still at their opening, long before any 24 h outcome.
 // Across the day (review W7): no commit slot (market, participant) in two batches, and every fate-seal memo of this day
 // that --signer sent in the window is in the index - an omitted batch is a mismatch.
-// The rule in the index must hash to the rule id's pinned hash (RULE_SHA256).
+// The rule in the index must be a rule the registry pins (fate-agent-core RULES: its id known and its text hashing to that
+// id's pin), and every row of the day must carry that one rule. Since 2026-12-03 there are two pinned rules (v1, and v2 with
+// the AI's calibration map): a day sealed under v1 verifies exactly as before, a day mixing rules is a mismatch, and a rule
+// id the registry does not pin is refused, never guessed.
 //
 // Exit 0: every batch verified on chain. 1: a mismatch (a digest, a count, a memo, a late seal, an omitted or duplicated
 // batch). 2: cannot verify (bad input, no --signer / --rpc, an unsealed batch, a transaction the RPC does not return).
@@ -31,7 +34,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  RULE_ID, RULE_SHA256, REVEAL_SCHEMA, AI_ID, MEMO_PREFIX, MAX_SEAL_LAG_MS, canonicalJson, sha256Hex, parseBatch, parseMemo,
+  isPinnedRule, REVEAL_SCHEMA, AI_ID, MEMO_PREFIX, MAX_SEAL_LAG_MS, canonicalJson, sha256Hex, parseBatch, parseMemo,
   summarize, memoCounts, sealDeadlineOf, slotKey, dayEndMs, DAY_MS,
 } from './lib/fate-agent-core.mjs'
 import { memosOfTransaction, signaturesInWindow } from './bench-anchor-verify.mjs'
@@ -58,7 +61,7 @@ async function getTransaction (fetchImpl, rpc, sig) {
 }
 
 /** Offline checks of one batch: returns a list of problems (empty = ok) and its rows. */
-export function checkBatch (dir, entry, day) {
+export function checkBatch (dir, entry, day, ruleId) {
   const problems = []
   let bytes
   try { bytes = fs.readFileSync(path.join(dir, path.basename(entry.file))) } catch (_) { return { problems: ['file missing: ' + entry.file], rows: [] } }
@@ -73,7 +76,7 @@ export function checkBatch (dir, entry, day) {
   try { rows = parseBatch(bytes.toString('utf8')) } catch (e) { return { problems: problems.concat('not canonical or not valid: ' + e.message), rows: [] } }
   for (const r of rows) {
     if (r.market_day !== day) { problems.push('a row of another day: ' + r.market_day); break }
-    if (r.rule_id !== RULE_ID) { problems.push('a row of another rule: ' + r.rule_id); break }
+    if (r.rule_id !== ruleId) { problems.push('a row of another rule: ' + r.rule_id); break }
   }
   const want = memoCounts(summarize(rows))
   for (const k of Object.keys(want)) if (memo[k] !== want[k]) problems.push('memo ' + k + '=' + memo[k] + ' but the rows give ' + want[k])
@@ -90,8 +93,8 @@ export async function run (argv, deps = {}) {
   let index
   try { index = JSON.parse(fs.readFileSync(path.join(a.dir, 'index.json'), 'utf8')) } catch (e) { err('[fate-verify] CANNOT VERIFY: index.json unreadable - ' + e.message); return 2 }
   if (!index || index.schema !== REVEAL_SCHEMA || !Array.isArray(index.batches)) { err('[fate-verify] CANNOT VERIFY: not a ' + REVEAL_SCHEMA + ' index'); return 2 }
-  if (!index.rule || index.rule.rule_id !== RULE_ID || sha256Hex(canonicalJson(index.rule)) !== RULE_SHA256) {
-    err('[fate-verify] MISMATCH: the revealed rule does not hash to the pinned ' + RULE_ID + ' rule'); return 1
+  if (!index.rule || !isPinnedRule(index.rule)) {
+    err('[fate-verify] MISMATCH: the revealed rule ' + String(index.rule && index.rule.rule_id) + ' is not a pinned rule, or does not hash to its pin'); return 1
   }
   const day = index.market_day
   const onChain = Boolean(a.rpc && a.signer)
@@ -99,7 +102,7 @@ export async function run (argv, deps = {}) {
   const all = []
   const slots = new Set()
   for (const entry of index.batches) {
-    const { problems, rows } = checkBatch(a.dir, entry, day)
+    const { problems, rows } = checkBatch(a.dir, entry, day, index.rule.rule_id)
     for (const r of rows) {
       const k = slotKey(r.market_id, r.participant_id)
       if (slots.has(k)) problems.push('slot ' + k + ' is in two batches')

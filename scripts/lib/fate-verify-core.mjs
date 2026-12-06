@@ -46,7 +46,17 @@ import {
 // ledger record written by an older one (fate-tick-verify.mjs isFinal): a verdict is only as final as the verifier that gave it.
 // v3 (2026-11-30): two successful signatures in one slot are ordered by the block's own signature list (getBlock, execution
 // order) when the signature list carries no transactionIndex; before, such a read was UNVERIFIABLE same_slot_order_unknown.
-export const VERIFY_VERSION = 'fate_verify_v3'
+// v4 (2026-12-03): the Pyth walk opens up to 200 successful transactions of the account (was 60). Measured on prod by
+// walking a few markets past the old cap: the post that set the print sat just past it, behind transactions that only READ
+// the account, and it carried the claimed print. A print can be up to the feed's heartbeat old, so 60 was too tight.
+// v5 (2026-12-03): the Pyth walk reads the account's successful transactions a page at a time (getTransactionsForAddress, up
+// to TX_PAGE_LIMIT full transactions per call) where the chain offers it, instead of listing signatures and opening each one.
+// The bytes are the same (measured on prod: meta and transaction equal getTransaction's) and the walk, the decoder and every
+// verdict are v4's; a page that is not plainly the account's history at or before the read (an item without slot or
+// transactionIndex, a slot above the read, a repeated signature, out of order, an empty or last page before the post) is not
+// used, and the v4 walk runs instead. The cap counts successful transactions only, without v4's limit of 4 listed signature
+// pages, so a read v4 stopped at the cap can be reached now: fate-tick-verify.mjs VERIFY_CARRIES reopens those.
+export const VERIFY_VERSION = 'fate_verify_v5'
 export const MATCH = 'MATCH'
 export const MISMATCH = 'MISMATCH'
 export const UNVERIFIABLE = 'UNVERIFIABLE'
@@ -79,9 +89,12 @@ export const PYTH_RECEIVER = 'rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ'
 export const PYTH_PROGRAMS = Object.freeze([PYTH_PUSH_ORACLE, PYTH_RECEIVER])
 export const PYTH_SOL_FEED_ID = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d'
 // How many successful transactions of the Pyth account the verifier opens walking back from a read's slot to the post that
-// set the print (readers of the account are most of the list). Past it: UNVERIFIABLE, never a guess.
-export const PYTH_TX_CAP = 60
+// set the print (readers of the account are most of the list). Past it: UNVERIFIABLE, never a guess. 200 since v4: the walk
+// also stops at 4 pages of SIG_LIST_LIMIT signatures, which leaves room for the failed ones listed between.
+export const PYTH_TX_CAP = 200
 export const SIG_LIST_LIMIT = 100
+// full transactions per getTransactionsForAddress page (v5): two pages hold PYTH_TX_CAP
+export const TX_PAGE_LIMIT = 100
 export const PREV_SLOT_LOOKBACK = 1000
 export const DEEP_CAVEAT = 'index completeness not proven - repeat with another RPC'
 
@@ -309,8 +322,8 @@ function checkOriginOffline (proof) {
 export function chainReader (chain) {
   const cache = new Map()
   const once = (key, f) => { if (!cache.has(key)) cache.set(key, f()); return cache.get(key) }
-  const send = async (method, params, history = false) => {
-    try { const r = await chain.rpc(method, params, { history }); return r && r.ok ? r : { ok: false, error: (r && r.error) || 'rpc_error' } } catch (e) { return { ok: false, error: String(e && e.message) } }
+  const send = async (method, params, history = false, pages = false) => {
+    try { const r = await chain.rpc(method, params, pages ? { history, pages } : { history }); return r && r.ok ? r : { ok: false, error: (r && r.error) || 'rpc_error' } } catch (e) { return { ok: false, error: String(e && e.message) } }
   }
   return {
     name: chain.name || 'rpc',
@@ -320,6 +333,11 @@ export function chainReader (chain) {
     // a day-old transaction needs a provider that keeps history: a history call (the tick's verify lane sends it to our keyed
     // full-history pool first, the public endpoint only as fallback; the CLI to whatever RPC the user gave)
     tx: (sig) => once('tx:' + sig, () => { const rq = getTransactionRequest(sig); return send(rq.method, rq.params, true) }),
+    // v5: the successful full transactions of `address` at or before `lteSlot`, newest first, a page at a time - only on a chain
+    // that declares it serves getTransactionsForAddress (chain.pages); null elsewhere, and the walk lists signatures instead
+    txPage: chain.pages ? (address, lteSlot, token = null) => once('tfa:' + address + ':' + lteSlot + ':' + (token || ''), () => send('getTransactionsForAddress', [address, {
+      transactionDetails: 'full', sortOrder: 'desc', limit: TX_PAGE_LIMIT, encoding: 'json', maxSupportedTransactionVersion: 1, commitment: 'finalized',
+      filters: { slot: { lte: lteSlot }, status: 'succeeded' }, ...(token ? { paginationToken: token } : {}) }], true, true)) : null,
     /** A signature of the first produced block after `slot`: the `before` cursor that lists an address at or before slot. */
     cursorAfter: (slot) => once('cur:' + slot, async () => {
       let from = slot + 1
@@ -556,11 +574,59 @@ async function stateOfRead (cr, proof, x, deep) {
   return f
 }
 
+/**
+ * One transaction of the Pyth walk against the claimed print: [] (the post that set it), a finding, or null (not a post of a
+ * print at least as new as the claimed one: walk on). The same rule for both ways of walking.
+ */
+function pythStep (t, account, p, x) {
+  const pr = pythPostRead(t, account)
+  if (!pr) return null
+  if (pr.undecodable) return [F(UNVERIFIABLE, pr.undecodable, { at: at(x) })]
+  const post = pr.post
+  // a successful post of an OLDER print may leave the account unchanged (the program keeps the newest publish time):
+  // walk past it; a NEWER print posted at or before the slot means the account could not hold the claimed one
+  if (post.publish_time < p.publish_time) return null
+  if (post.publish_time > p.publish_time) return [F(MISMATCH, 'newer_pyth_post_before_read', { at: at(x), caveat: DEEP_CAVEAT })]
+  const same = post.price === p.price && post.conf === p.conf && post.expo === p.expo
+  return same ? [] : [F(MISMATCH, 'pyth_print_differs', { at: at(x), caveat: DEEP_CAVEAT })]
+}
+
+/**
+ * v5: the walk over full-transaction pages. -> the findings, or null when the pages cannot be used as the account's history at
+ * or before the read (then the signature walk runs; it never changes what the walk would answer, only what it costs).
+ */
+export async function pythByPages (cr, x, account) {
+  const r = x.read
+  const p = r.pyth
+  const seen = new Set()
+  let token = null, opened = 0, last = null
+  for (;;) {
+    const res = await cr.txPage(account, r.slot, token)
+    if (!res.ok || !res.result || !Array.isArray(res.result.data) || !res.result.data.length) return null
+    for (const t of res.result.data) {
+      const sig = t && t.transaction && Array.isArray(t.transaction.signatures) ? t.transaction.signatures[0] : null
+      if (!t || !t.meta || !Number.isInteger(t.slot) || !Number.isInteger(t.transactionIndex) || typeof sig !== 'string' || !(t.slot <= r.slot) || seen.has(sig)) return null
+      if (last && !(t.slot < last.slot || (t.slot === last.slot && t.transactionIndex < last.index))) return null
+      seen.add(sig)
+      last = { slot: t.slot, index: t.transactionIndex }
+    }
+    for (const t of res.result.data) {
+      if (t.meta.err != null) continue
+      if (++opened > PYTH_TX_CAP) return [F(UNVERIFIABLE, 'pyth_post_beyond_cap', { at: at(x) })]
+      const step = pythStep(t, account, p, x)
+      if (step) return step
+    }
+    token = res.result.paginationToken
+    if (typeof token !== 'string' || !token) return null
+  }
+}
+
 /** PYTH of one read: walk the Pyth account's successful transactions back from the read's slot to the newest post. */
-async function pythOfRead (cr, x, account) {
+export async function pythOfRead (cr, x, account) {
   const r = x.read
   const p = r.pyth
   if (!p || typeof p.price !== 'string' || typeof p.conf !== 'string' || !Number.isInteger(p.expo) || !Number.isInteger(p.publish_time)) return [F(UNVERIFIABLE, 'pyth_print_missing', { at: at(x) })]
+  if (cr.txPage) { const byPages = await pythByPages(cr, x, account); if (byPages) return byPages }
   const cur = await cr.cursorAfter(r.slot)
   if (!cur.ok) return [F(UNVERIFIABLE, 'cursor_unavailable', { at: at(x) })]
   let cursor = cur.result.signature
@@ -582,16 +648,8 @@ async function pythOfRead (cr, x, account) {
         if (++opened > PYTH_TX_CAP) return [F(UNVERIFIABLE, 'pyth_post_beyond_cap', { at: at(x) })]
         const t = await cr.tx(s.signature)
         if (!t.ok || t.result == null) return [F(UNVERIFIABLE, 'pyth_tx_unavailable', { at: at(x) })]
-        const pr = pythPostRead(t.result, account)
-        if (!pr) continue
-        if (pr.undecodable) return [F(UNVERIFIABLE, pr.undecodable, { at: at(x) })]
-        const post = pr.post
-        // a successful post of an OLDER print may leave the account unchanged (the program keeps the newest publish time):
-        // walk past it; a NEWER print posted at or before the slot means the account could not hold the claimed one
-        if (post.publish_time < p.publish_time) continue
-        if (post.publish_time > p.publish_time) return [F(MISMATCH, 'newer_pyth_post_before_read', { at: at(x), caveat: DEEP_CAVEAT })]
-        const same = post.price === p.price && post.conf === p.conf && post.expo === p.expo
-        return same ? [] : [F(MISMATCH, 'pyth_print_differs', { at: at(x), caveat: DEEP_CAVEAT })]
+        const step = pythStep(t.result, account, p, x)
+        if (step) return step
       }
       if (ord.ambiguous == null) break
     }

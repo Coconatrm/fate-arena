@@ -23,7 +23,7 @@ that are sealed the same way. Nothing here is ranked yet.
 Everything runs on plain `node` with no `npm install`. License: MIT.
 
 ```
-node scripts/fate-verify.mjs --proof <proof.json> --rpc <your RPC> [--rpc <a second RPC>] [--seeds <dir>] [--journal <file>] [--deep]
+node scripts/fate-verify.mjs --proof <proof.json> --rpc <your RPC> [--rpc <a second RPC>] [--seeds <dir|url>] [--journal <file|url>] [--deep]
 node scripts/fate-agent-verify.mjs <revealed day dir> --rpc <your RPC> --signer <the arena's seal key>
 node scripts/fate-agent-score.mjs --agent <agent pubkey> --proofs <proofs dir> <revealed day dir> [...]
 ```
@@ -34,11 +34,29 @@ Proofs are served at `https://fatearena.xyz/api/fate/proof/<market id>`; `--proo
 calls and many come back HTTP 429, so it takes minutes. A keyed endpoint (free tiers are enough) is much faster. Pass two
 `--rpc` to cross-check an index; the report names each RPC by its host only, never by its URL.
 
-**What an outside run reports today.** With the proof and an RPC alone, the outcome itself is recomputed and checked
-(PROOF, RULE, OUTCOME, OPEN, WINDOW, SLOTS, ORIGIN). Two items need inputs we have not published yet: COMMIT needs the
-market journal (`--journal`) and LOTTERY needs the revealed day seed (`--seeds`). Without them each answers
-UNVERIFIABLE and so does the overall verdict; the per-item lines still show what was proven. `STATE` is
-CONSISTENT_NOT_PROVEN without `--deep`.
+**Check one closed market, the full command.** Pick any market id from `https://fatearena.xyz/api/fate/markets?state=closed`
+(`fate_market_id`), then:
+
+```
+ID='fate:<mint>:<slot>'
+node scripts/fate-verify.mjs --deep \
+  --proof   "https://fatearena.xyz/api/fate/proof/$ID" \
+  --journal "https://fatearena.xyz/api/fate/journal/$ID" \
+  --seeds   https://fatearena.xyz/api/fate/seeds \
+  --rpc <your RPC>
+```
+
+`--journal` serves that market's `market_open` row (the close seed's commit, never the seed). `--seeds` serves the lottery
+day seed of a day only once it is revealed, after the day ended; before that the verifier says the seed is not revealed.
+
+**What it reports, and why the overall verdict is not MATCH yet.** The overall verdict is the worst item. Every item that
+the proof, the chain, the journal and the seed can settle can be MATCH: PROOF, RULE, OUTCOME, OPEN, WINDOW, SLOTS, ORIGIN,
+STATE (with `--deep`), PYTH and LOTTERY. One item cannot, by design: COMMIT checks that the close seed's commit in the
+journal matches the proof and came before the close window, but the journal is our own record until it is anchored on
+chain, so COMMIT says CONSISTENT_NOT_PROVEN. The best overall verdict today is therefore CONSISTENT_NOT_PROVEN (exit 3)
+with every other line MATCH. Without `--journal` and `--seeds`, COMMIT and LOTTERY say UNVERIFIABLE and so does the overall
+verdict (exit 2). `STATE` is CONSISTENT_NOT_PROVEN without `--deep`. An RPC that rate-limits or lost a transaction makes
+an item UNVERIFIABLE, never MISMATCH: run it again, or with a second `--rpc`.
 
 ## What you can verify
 
@@ -47,7 +65,7 @@ CONSISTENT_NOT_PROVEN without `--deep`.
   slot time, the vault balances after the named signature, the Pyth print, the pool-creation transaction, the lottery
   entropy block. It answers MATCH, MISMATCH, UNVERIFIABLE or CONSISTENT_NOT_PROVEN per item and never trusts the stored
   outcome. With `--deep` it walks the vaults' signature history; when two signatures share a slot it orders them by the
-  block's own transaction list (verifier `fate_verify_v3`).
+  block's own transaction list, and the Pyth walk reads the account's history a page at a time (verifier `fate_verify_v5`).
 - **That the read times were not chosen.** The close-read jitter comes from a seed whose sha256 is published when the
   market opens.
 - **That forecasts were committed before the outcome.** Each batch's sha256 is in a Memo transaction signed by the arena's

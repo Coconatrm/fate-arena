@@ -23,7 +23,7 @@
 // Node builtins only (through fate-core and fate-agent-core), so the public verifier carries it unchanged.
 // Base-port: pending - chain-agnostic scoring, pump.fun markets.
 
-import { scoreCall, gridP, proofHashesMatch, roundHalfAway, fixed } from './fate-core.mjs'
+import { scoreCall, gridP, mScored, proofHashesMatch, roundHalfAway, fixed } from './fate-core.mjs'
 import { canonicalJson, sha256Hex, isValidMint } from './fate-agent-core.mjs'
 import { checkExternalRow } from './fate-agent-api-core.mjs'
 
@@ -44,8 +44,25 @@ export function outcomesOf (proofs) {
   return out
 }
 
-/** The score record of ONE sealed row against the outcomes; null when its market has not closed (nothing to say yet). */
-export function scoreRow (row, outcomes, check = checkExternalRow) {
+/**
+ * The house AI seals its model's own probability (e.g. 0.5600584, or 0.0155), and the call grid takes hundredths inside
+ * p_range only, so such a row is unscored as sealed (its probability is not rounded when it is written). For
+ * the house AI's OWN page lines (houseGrid, unranked, never the board) a house row is scored at its sealed probability put
+ * on the grid by the m_scored steps: rounded half away to hundredths, then into p_range. A pure function of the sealed
+ * number, so the outcome takes no part in it; an external row is never moved. -> the grid string, or null (ABSTAIN / none).
+ */
+export function houseGridP (row, rule) {
+  if (!row || row.participant_kind !== 'house' || row.call === 'ABSTAIN' || row.scoring_p == null) return null
+  const p = Number(row.scoring_p)
+  if (!Number.isFinite(p) || p < 0 || p > 1) return null
+  return mScored(String(row.scoring_p), rule)
+}
+
+/**
+ * The score record of ONE sealed row against the outcomes; null when its market has not closed (nothing to say yet).
+ * opts.houseGrid: score a house row at houseGridP (see there) and say so in `scored_p`; the leaf hash stays the sealed row's.
+ */
+export function scoreRow (row, outcomes, check = checkExternalRow, { houseGrid = false } = {}) {
   const o = outcomes.get(row.market_id)
   if (!o) return null
   const base = { market_id: row.market_id, fate_market_id: o.fate_market_id, market_day: typeof row.market_day === 'string' ? row.market_day : null,
@@ -66,25 +83,26 @@ export function scoreRow (row, outcomes, check = checkExternalRow) {
   const acceptedAt = Math.floor((ext ? row.submitted_at : row.inputs_as_of) / 1000)
   const acceptUntil = ext ? deadlineS - margin : deadlineS
   let pH = null
+  const snapped = houseGrid ? houseGridP(row, o.rule) : null
   if (row.call !== 'ABSTAIN') {
-    const g = gridP(String(row.scoring_p), o.rule)
+    const g = gridP(String(snapped ?? row.scoring_p), o.rule)
     if (!g.ok) return res('unscored', { unscored: g.reason })
     pH = g.h
   }
   const m = row.prior && typeof row.prior.value === 'number' ? String(row.prior.value) : null
   const s = scoreCall({ kind: 'per_coin', call: { side: row.call, p_h: pH, accepted_at: acceptedAt, owner: null },
     market: { outcome: o.outcome, m, accept_until: acceptUntil, late_seal: row.sealed !== true, excluded_owners: [] } }, o.rule)
-  return { ...base, ...s }
+  return snapped != null ? { ...base, scored_p: snapped, ...s } : { ...base, ...s }
 }
 
 /**
  * Every closed row of ONE participant -> { schema, participant_id, calls: [...], totals }. Rows sorted by market id, so the
  * API and the standalone checker print the same bytes. `rows` may hold other participants: they are left out.
  */
-export function scoreParticipant (participantId, rows, outcomes, check = checkExternalRow) {
+export function scoreParticipant (participantId, rows, outcomes, check = checkExternalRow, opts = {}) {
   const calls = []
   for (const r of rows.filter((x) => x && x.participant_id === participantId).sort((a, b) => (a.market_id < b.market_id ? -1 : a.market_id > b.market_id ? 1 : 0))) {
-    const s = scoreRow(r, outcomes, check)
+    const s = scoreRow(r, outcomes, check, opts)
     if (s) calls.push(s)
   }
   const t = { closed: calls.length, scored: 0, abstained: 0, voided: 0, late: 0, unscored: 0, excluded: 0, sum_a_e4: 0 }

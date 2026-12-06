@@ -260,14 +260,16 @@ export function checkCall (req, { nowS, agents, marketOf, nonces, slots, rule })
  * The sealed row (fate_seal_call_v1) of an accepted call. baseForward: the house's base forward document (baseForwardOf),
  * the same prior the house rows of the market carry. submittedAtMs: the server clock. salt: 32 random bytes as hex.
  */
-export function buildExternalRow ({ ok, agent, facts, call, req, submittedAtMs, salt, baseForward }) {
+export function buildExternalRow ({ ok, agent, facts, call, req, submittedAtMs, salt, baseForward, dayRule = RULE }) {
   if (!ok) throw new Error('buildExternalRow: not an accepted call')
   if (!/^[0-9a-f]{64}$/.test(String(salt))) throw new Error('buildExternalRow: salt is 32 bytes of hex')
   const pr = priorOf(facts.market_day, baseForward)
   const openMs = facts.t_open_s * 1000, deadlineMs = facts.deadline_s * 1000
   const p = call.p_source === 'given' ? call.p_h / 100 : null
   const row = {
-    format: FORMAT, rule_id: RULE.rule_id, market_kind: 'per_coin', market_id: facts.market_id, market_id_scheme: RULE.market.per_coin.id_scheme,
+    // the rule of the market's day (fate-agent-core ruleForDay): a day's rows never mix rules. The fields below are the same
+    // in every pinned rule (tests/test-fate-agent.mjs pins that the rules differ only in rule_id and participants)
+    format: FORMAT, rule_id: dayRule.rule_id, market_kind: 'per_coin', market_id: facts.market_id, market_id_scheme: RULE.market.per_coin.id_scheme,
     mint: facts.mint, pool: facts.pool, market_day: facts.market_day, migrated_at: facts.migrated_at_s * 1000,
     line: null, line_null_reason: 'per_coin_market', line_rule_id: null, line_inputs_hash: null,
     market_open_at: openMs, market_open_null_reason: null, open_for_deadline_at: openMs, open_basis: 'open',
