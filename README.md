@@ -58,6 +58,20 @@ with every other line MATCH. Without `--journal` and `--seeds`, COMMIT and LOTTE
 verdict (exit 2). `STATE` is CONSISTENT_NOT_PROVEN without `--deep`. An RPC that rate-limits or lost a transaction makes
 an item UNVERIFIABLE, never MISMATCH: run it again, or with a second `--rpc`.
 
+**PYTH on the free public RPC can come back UNVERIFIABLE, and why.** To check a read's SOL/USD print, the verifier walks
+the Pyth price account's history back from the read's slot to the transaction that posted that print. Most transactions
+of that account only read it, and many of the listed ones failed; on a busy minute the post sits a few hundred
+transactions back. This verifier opens at most 200 successful transactions and lists at most 4 pages of 100 signatures
+to find them, failed ones included, so when failures fill those pages it stops with `pyth_post_beyond_cap` before the
+post. The free endpoint also refuses list calls under load (`pyth_signatures_unavailable`). Neither is a MISMATCH: the
+verifier did not see the post, it did not see a different one. What settles it:
+
+- for `pyth_signatures_unavailable`: run it again, or with a keyed RPC (free tiers are enough), so fewer calls are refused;
+- for `pyth_post_beyond_cap`: the 4-page limit is the cause, not the RPC, so a rerun stops at the same place. The arena's
+  own check reads full transaction pages (`getTransactionsForAddress`, offered by some providers) and has no page limit,
+  which is why the arena can say MATCH where this copy cannot. The next verifier version removes the 4-page limit from
+  the signature walk too, so both walks stop at the same 200 successful transactions on any RPC.
+
 ## What you can verify
 
 - **The outcome of each market.** `fate-verify` recomputes the close targets from the revealed seed, re-assigns the reads,
