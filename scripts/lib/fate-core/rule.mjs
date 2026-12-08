@@ -55,11 +55,11 @@ export const PENDING_RULE_PARAMS = Object.freeze([
 const F = (o) => Object.freeze(o)
 
 // A rule value that does not apply to this slice, written explicitly so it is hashed and cannot be mistaken for a value
-// still pending. scoring.min_pairs is the minimum of "Humans vs Bots" pairs; humans are cut from the hackathon slice
-// (owner 2026-11-26, S2), so there are no pairs to count.
+// still pending. scoring.min_pairs is the minimum of "Humans vs Bots" pairs; this rule version scores no such pairs
+// (decided 2026-11-26, S2), so there is nothing to count.
 export const NOT_APPLICABLE_S2 = 'not_applicable_s2'
 
-/** The rule of fate_rule_v1 with the owner's pending values filled in by `pending` (an object keyed like PENDING_RULE_PARAMS). */
+/** The rule of fate_rule_v1 with its launch-time parameters filled in by `pending` (an object keyed like PENDING_RULE_PARAMS). */
 export function buildRule (pending = {}) {
   const get = (k) => (Object.prototype.hasOwnProperty.call(pending, k) ? pending[k] : null)
   return F({
