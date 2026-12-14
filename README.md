@@ -70,6 +70,15 @@ node scripts/fate-agent-score.mjs --agent <agent pubkey> --proofs <proofs dir> <
 
 Proofs are served at `https://fatearena.xyz/api/fate/proof/<market id>`; `--proof` takes that URL or a saved file.
 
+**The seal key.** Every seal memo is signed, and its fee paid, by `7Yu23Kue2fhFKgcxrFizPHDQEEpFLztbo8oRcUrCjRnp`. That is
+the `--signer` to pass: `fate-agent-verify` trusts the signer it is given, not the index, so check the key against this line,
+not against anything the revealed files say.
+
+**The revealed days.** `https://fatearena.xyz/api/fate/reveal` lists the market days whose sealed forecasts are revealed.
+A day is `https://fatearena.xyz/api/fate/reveal/<YYYY-MM-DD>/index.json` plus every batch file its `batches[].file` names,
+at `https://fatearena.xyz/api/fate/reveal/<YYYY-MM-DD>/<file>`. Save the index and those files into one directory; that
+directory is the `<revealed day dir>` above. A day is revealed only after every forecast of it is past its 24 h mark.
+
 **Which RPC.** Any Solana RPC works. The free public endpoint (the default) throttles: one full check makes a few hundred
 calls and many come back HTTP 429, so it takes minutes. A keyed endpoint (free tiers are enough) is much faster. Pass two
 `--rpc` to cross-check an index; the report names each RPC by its host only, never by its URL.
@@ -101,16 +110,15 @@ an item UNVERIFIABLE, never MISMATCH: run it again, or with a second `--rpc`.
 **PYTH on the free public RPC can come back UNVERIFIABLE, and why.** To check a read's SOL/USD print, the verifier walks
 the Pyth price account's history back from the read's slot to the transaction that posted that print. Most transactions
 of that account only read it, and many of the listed ones failed; on a busy minute the post sits a few hundred
-transactions back. This verifier opens at most 200 successful transactions and lists at most 4 pages of 100 signatures
-to find them, failed ones included, so when failures fill those pages it stops with `pyth_post_beyond_cap` before the
-post. The free endpoint also refuses list calls under load (`pyth_signatures_unavailable`). Neither is a MISMATCH: the
+transactions back. This verifier opens at most 200 successful transactions and lists at most 20 pages of 100 signatures
+to find them, failed ones included; past either bound it stops with `pyth_post_beyond_cap` before the post. The free endpoint also refuses list calls under load (`pyth_signatures_unavailable`). Neither is a MISMATCH: the
 verifier did not see the post, it did not see a different one. What settles it:
 
 - for `pyth_signatures_unavailable`: run it again, or with a keyed RPC (free tiers are enough), so fewer calls are refused;
-- for `pyth_post_beyond_cap`: the 4-page limit is the cause, not the RPC, so a rerun stops at the same place. The arena's
-  own check reads full transaction pages (`getTransactionsForAddress`, offered by some providers) and has no page limit,
-  which is why the arena can say MATCH where this copy cannot. The next verifier version removes the 4-page limit from
-  the signature walk too, so both walks stop at the same 200 successful transactions on any RPC.
+- for `pyth_post_beyond_cap`: a rerun on the same RPC stops at the same place. A keyed RPC that serves full transaction
+  pages (`getTransactionsForAddress`) reaches further, and the arena's own check uses one. Since `fate_verify_v6` both
+  walks stop at the same 200 successful transactions, so this copy and the arena agree unless more than 20 pages of
+  mostly failed signatures sit before the post.
 
 ## What you can verify
 
@@ -119,7 +127,9 @@ verifier did not see the post, it did not see a different one. What settles it:
   slot time, the vault balances after the named signature, the Pyth print, the pool-creation transaction, the lottery
   entropy block. It answers MATCH, MISMATCH, UNVERIFIABLE or CONSISTENT_NOT_PROVEN per item and never trusts the stored
   outcome. With `--deep` it walks the vaults' signature history; when two signatures share a slot it orders them by the
-  block's own transaction list, and the Pyth walk reads the account's history a page at a time (verifier `fate_verify_v5`).
+  block's own transaction list, and the Pyth walk reads the account's history a page at a time (verifier `fate_verify_v7`). A read the
+  recomputation uses but whose slot is not an integer cannot be checked on the chain, so SLOTS, STATE and PYTH say
+  UNVERIFIABLE `read_without_slot` for it: a proof this verifier cannot fully check never gets the honest proof's verdict.
 - **That the read times were not chosen.** The close-read jitter comes from a seed whose sha256 is published when the
   market opens.
 - **That forecasts were committed before the outcome.** Each batch's sha256 is in a Memo transaction signed by the arena's

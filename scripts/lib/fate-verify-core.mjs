@@ -56,7 +56,22 @@ import {
 // transactionIndex, a slot above the read, a repeated signature, out of order, an empty or last page before the post) is not
 // used, and the v4 walk runs instead. The cap counts successful transactions only, without v4's limit of 4 listed signature
 // pages, so a read v4 stopped at the cap can be reached now: fate-tick-verify.mjs VERIFY_CARRIES reopens those.
-export const VERIFY_VERSION = 'fate_verify_v5'
+// v6 (2026-12-06): the signature walk (the one every RPC serves, so the one an outside run takes) no longer stops at 4 listed
+// pages. It counts successful transactions up to PYTH_TX_CAP, as the pages walk does, under a ceiling of PYTH_SIG_PAGE_MAX
+// listed pages. Failed transactions of the account sit between the successful ones in the signature list, and 4 pages of
+// SIG_LIST_LIMIT often held fewer than PYTH_TX_CAP successful ones, so a judge on a public RPC got pyth_post_beyond_cap
+// where the tick's pages walk reached the post. Both walks now stop at the same successful transaction unless more than
+// PYTH_SIG_PAGE_MAX pages of signatures are listed before it (then only the signature walk stops, at its ceiling). The
+// decoder, the order and every verdict rule are v5's: VERIFY_CARRIES reopens only records a walk bound decided.
+// v7 (2026-12-14, security audit of 2026-12-12, V-1): a usable read (open status ok, close status in READ_STATUSES) whose
+// slot is not an integer is no longer dropped from the chain items. It still counts in the recomputation, as before, so its
+// block time, balances and Pyth print must be checked; they cannot be (there is no slot to ask about), and SLOTS, STATE and
+// PYTH (the last two when the read is in its window, PYTH when it is needed) say UNVERIFIABLE read_without_slot. Before v7
+// such a read made those items MATCH by absence: a proof whose close reads were rewritten to flip the outcome, with the
+// slots replaced by strings or null, came out CONSISTENT_NOT_PROVEN, the code of an honest proof. Also: checkOriginOffline
+// runs under the same guard as the other offline items, so a malformed graduation (slot null) is UNVERIFIABLE not_computable
+// instead of an exception (V-5). Every other check, bound and order is v6's.
+export const VERIFY_VERSION = 'fate_verify_v7'
 export const MATCH = 'MATCH'
 export const MISMATCH = 'MISMATCH'
 export const UNVERIFIABLE = 'UNVERIFIABLE'
@@ -89,10 +104,13 @@ export const PYTH_RECEIVER = 'rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ'
 export const PYTH_PROGRAMS = Object.freeze([PYTH_PUSH_ORACLE, PYTH_RECEIVER])
 export const PYTH_SOL_FEED_ID = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d'
 // How many successful transactions of the Pyth account the verifier opens walking back from a read's slot to the post that
-// set the print (readers of the account are most of the list). Past it: UNVERIFIABLE, never a guess. 200 since v4: the walk
-// also stops at 4 pages of SIG_LIST_LIMIT signatures, which leaves room for the failed ones listed between.
+// set the print (readers of the account are most of the list). Past it: UNVERIFIABLE, never a guess. 200 since v4.
 export const PYTH_TX_CAP = 200
 export const SIG_LIST_LIMIT = 100
+// v6: the most signature pages the walk lists before PYTH_TX_CAP successful transactions are opened. It bounds the list calls
+// when nearly every listed transaction failed; at 20 pages of SIG_LIST_LIMIT the cap is reached unless more than 90% of the
+// account's transactions failed. A walk stopped here is UNVERIFIABLE pyth_post_beyond_cap, a bound of this version like the cap.
+export const PYTH_SIG_PAGE_MAX = 20
 // full transactions per getTransactionsForAddress page (v5): two pages hold PYTH_TX_CAP
 export const TX_PAGE_LIMIT = 100
 export const PREV_SLOT_LOOKBACK = 1000
@@ -142,19 +160,19 @@ export function readsToCheck (proof, rule = proof.rule) {
   try { openT = openTargets(proof.t_open, rule) } catch { openT = null }
   try { const r = recomputeOutcome(proof, rule); if (!r.error) { closeT = r.targets; medoid = Number.isInteger(r.medoid) ? r.medoid : null } } catch { closeT = null }
   sideReads(proof, 'open').forEach((r, i) => {
-    if (!r || r.status !== 'ok' || !Number.isInteger(r.slot)) return
+    if (!r || r.status !== 'ok') return
     const ti = openT ? rule.open_offsets_s.indexOf(r.offset) : -1
     const win = !openT || (ti >= 0 && inWindow(r.block_time, openT[ti], rule))
-    out.push({ side: 'open', index: i, read: r, inWindow: win, needsPyth: win })
+    out.push({ side: 'open', index: i, read: r, inWindow: win, needsPyth: win, slotless: !Number.isInteger(r.slot) })
   })
   sideReads(proof, 'close').forEach((r, i) => {
-    if (!r || !READ_STATUSES.has(r.status) || !Number.isInteger(r.slot)) return
+    if (!r || !READ_STATUSES.has(r.status)) return
     const win = !closeT || (Number.isInteger(r.target_index) && inWindow(r.block_time, closeT[r.target_index], rule))
     // the medoid's floor flag uses its Pyth; a status that SAYS something about Pyth (stale_pyth, pyth_stale_but_decisive) is a
     // claim about the print and is checked too, decisive or not (relabelling one read changes which reads count)
     const usedSol = medoid === i && r.status === 'ok'
     const pythClaim = r.status !== 'ok'
-    out.push({ side: 'close', index: i, read: r, inWindow: win, needsPyth: win && (usedSol || pythClaim || !decisiveWithoutPyth(r, base, rule)) })
+    out.push({ side: 'close', index: i, read: r, inWindow: win, needsPyth: win && (usedSol || pythClaim || !decisiveWithoutPyth(r, base, rule)), slotless: !Number.isInteger(r.slot) })
   })
   return out
 }
@@ -492,6 +510,7 @@ async function checkSlots (cr, proof) {
   const f = []
   const truth = new Map()
   for (const x of readsToCheck(proof)) {
+    if (x.slotless) { f.push(F(UNVERIFIABLE, 'read_without_slot', { at: at(x) })); continue }
     const r = await cr.blockTime(x.read.slot)
     if (!r.ok || !Number.isInteger(r.result)) f.push(F(UNVERIFIABLE, 'block_time_unavailable', { at: at(x) }))
     else if (r.result !== x.read.block_time) truth.set(x.side + ':' + x.index, r.result)
@@ -631,7 +650,7 @@ export async function pythOfRead (cr, x, account) {
   if (!cur.ok) return [F(UNVERIFIABLE, 'cursor_unavailable', { at: at(x) })]
   let cursor = cur.result.signature
   let opened = 0
-  for (let page = 0; page < 4; page++) {
+  for (let page = 0; page < PYTH_SIG_PAGE_MAX; page++) {
     const list = await cr.sigsBefore(account, cursor)
     if (!list.ok || !Array.isArray(list.result)) return [F(UNVERIFIABLE, 'pyth_signatures_unavailable', { at: at(x) })]
     if (!list.result.length) return [F(UNVERIFIABLE, 'pyth_post_not_found', { at: at(x) })]
@@ -655,7 +674,7 @@ export async function pythOfRead (cr, x, account) {
     }
     cursor = list.result[list.result.length - 1].signature
   }
-  return [F(UNVERIFIABLE, 'pyth_post_beyond_cap', { at: at(x) })]
+  return [F(UNVERIFIABLE, 'pyth_post_beyond_cap', { at: at(x), bound: 'pages' })]
 }
 
 async function checkLotteryChain (cr, proof) {
@@ -687,6 +706,13 @@ async function chainFindings (chain, proof, deep) {
   const account = (proof.rule && proof.rule.pyth_sol_usd_account) || PYTH_SOL_USD_ACCOUNT
   for (const x of readsToCheck(proof)) {
     if (!x.inWindow) continue
+    // v7: a read the recomputation uses but whose slot is not an integer cannot be looked up on the chain; it is named, never
+    // skipped (v6 and before dropped it here and in SLOTS, so a forged slot-less read left every chain item MATCH)
+    if (x.slotless) {
+      out.STATE.push(F(UNVERIFIABLE, 'read_without_slot', { at: at(x) }))
+      if (x.needsPyth) out.PYTH.push(F(UNVERIFIABLE, 'read_without_slot', { at: at(x) }))
+      continue
+    }
     for (const f of await stateOfRead(cr, proof, x, deep)) out.STATE.push(f)
     if (x.needsPyth) for (const f of await pythOfRead(cr, x, account)) out.PYTH.push(f)
   }
@@ -728,7 +754,7 @@ export async function verifyProof (proof, { chains = [], seedDocOf = null, journ
   findings.WINDOW = ruleOk ? guard(() => checkWindow(proof, rule)) : [F(UNVERIFIABLE, 'rule_not_trusted')]
   findings.COMMIT = await checkCommit(proof, journal, rule)
   const lotteryOff = await checkLotteryOffline(proof, seedDocOf)
-  const originOff = checkOriginOffline(proof)
+  const originOff = guard(() => checkOriginOffline(proof))
   let chainF
   if (!chains.length) chainF = Object.fromEntries(CHAIN_ITEMS.map((k) => [k, [F(UNVERIFIABLE, 'no_rpc')]]))
   else {
